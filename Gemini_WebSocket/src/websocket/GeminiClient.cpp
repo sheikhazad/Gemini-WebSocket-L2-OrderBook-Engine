@@ -94,7 +94,6 @@ void GeminiClient::onMessage(const ix::WebSocketMessagePtr& ixWsMsg)
         case WebSocketMessageType::Message:
             try
             {
-                _lastMessageTime = std::chrono::steady_clock::now();
                 handleTextMessage(ixWsMsg->str);
             }
             catch (const std::exception& e)
@@ -146,6 +145,10 @@ void GeminiClient::handleTextMessage(const std::string& ixWsMsg)
         {
         return; // If message is not valid JSON or does not contain expected fields, we ignore it. 
                 //In production, we should log this.
+        }
+
+        if (jsonMsg.contains("type") && jsonMsg["type"] == "update") {
+            _lastMessageTime = std::chrono::steady_clock::now();
         }
 
         //As explained above, it's called by IXWebSocket internal threads, so we need to protect shared state (orderbook and current top-of-book).
