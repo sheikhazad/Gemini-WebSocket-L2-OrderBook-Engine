@@ -57,15 +57,17 @@ void GeminiClient::start()
     // Keep-alive to prevent silent timeouts. Gemini may disconnect if it doesn't receive pings within a certain interval.
     _ixWs.setPingInterval(30);
 
-    _ixWs.start(); 
+    // All resources have already been constructed. After this line, T2 can enter onMessage() and proceed and touch orderbook
+    // Allow callbacks before starting network activity.
+    _ready.store(true, std::memory_order_release);
+
+    _ixWs.start();
 
     // ix::WebSocket::start() is a not blocking call. 
     // So no need to Launch the background network thread from wrapper thread
     // _ixWsThread = std::thread([this]() { _ixWs.start(); });
 
-    // 2. Wait until setup is done
-    // After this line, T2 can enter onMessage() and proceed and touch orderbook
-    _ready.store(true, std::memory_order_release);
+   
 }
 
 bool GeminiClient::isConnected() const 
@@ -74,6 +76,18 @@ bool GeminiClient::isConnected() const
 
 void GeminiClient::onMessage(const ix::WebSocketMessagePtr& ixWsMsg) 
 {
+    // Hold this lock throughout callback processing.
+    // stop() cannot proceed until this callback finishes.
+
+    /*
+        - T1 (main thread) calls client.stop().
+        - T1 waits to acquire _callbackMutex.
+        - T2 (WebSocket thread) finishes its current onMessage() and releases the mutex _callbackMutex.
+        - T1 acquires the mutex, sets _stopped = true, and releases the mutex.
+        - T1 calls _ixWs.stop(). 
+        */
+    std::lock_guard<std::mutex> callbackLock(_callbackMutex);
+
     //When T1 (Main) call _ixWs.stop(), it sends a signal to its internal network thread (T2), but it's not guarantee 
     //that T2 has finished executing the current callback (onMessage) before returning.
 
@@ -98,17 +112,18 @@ void GeminiClient::onMessage(const ix::WebSocketMessagePtr& ixWsMsg)
             }
             catch (const std::exception& e)
             {
-                std::cerr << "[FATAL] Exception in handleTextMessage: " << e.what() << std::endl;
+                std::cerr << "[ERROR] Exception in handleTextMessage: " << e.what() << std::endl;
+                _done.store(true, std::memory_order_relaxed);
             }
             catch (...)
             {
                 std::cerr << "[FATAL] Unknown exception in handleTextMessage" << std::endl;
+                _done.store(true, std::memory_order_relaxed);
             }
             return;
 
         case WebSocketMessageType::Open:
-            std::cout << "[WS] Open: connected to " 
-                      << _ixWs.getUrl() << std::endl;
+            std::cout << "[WS] Open: connected to " << _ixWs.getUrl() << std::endl;
             return;       
 
         case WebSocketMessageType::Close:
@@ -128,8 +143,6 @@ void GeminiClient::onMessage(const ix::WebSocketMessagePtr& ixWsMsg)
         case WebSocketMessageType::Ping:
         case WebSocketMessageType::Pong:
         case WebSocketMessageType::Fragment:
-            return;  
-            
         default:
             return;
     }
@@ -188,7 +201,7 @@ void GeminiClient::handleTextMessage(const std::string& ixWsMsg)
 
 GeminiClient::~GeminiClient(){ stop(); }
 
-
+/*
 //When T1 (Main) call _ixWs.stop(), it sends a signal to its internal network thread (T2), but it doesn't always guarantee 
 //that T2 has finished executing the current callback (onMessage) before returning.
 void GeminiClient::stop()
@@ -206,10 +219,44 @@ void GeminiClient::stop()
     _ixWs.close();
     
     // 3. WAIT: Give the internal T2 thread time to finish its current loop iteration
+    //Note: Fixing this with a sleep is not ideal. 
+    //A better approach would be to use a condition variable or 
+    //some other synchronization mechanism to ensure that T2 has finished its work before proceeding. 
+    //However, for simplicity, we will use a sleep here.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));  // This reduces the chance of T2 re-entering callbacks, 
                                                                   // but does not guarantee termination.
 
 
+} 
+*/
+
+void GeminiClient::stop()
+{
+    {
+        /*
+        - T1 (main thread) calls client.stop().
+        - T1 waits to acquire _callbackMutex.
+        - T2 (WebSocket thread) finishes its current onMessage() and releases the mutex _callbackMutex.
+        - T1 acquires the mutex, sets _stopped = true, and releases the mutex.
+        - T1 calls _ixWs.stop(). 
+        */
+        // Wait for any currently executing callback to finish.
+        std::lock_guard<std::mutex> lock(_callbackMutex);
+
+        bool expected = false;
+        if (!_stopped.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        {
+            return;
+        }
+    }
+
+    std::cout << "[SYSTEM] Stopping WebSocket..." << std::endl;
+
+    // Stop the IXWebSocket background activity.
+    _ixWs.stop();
+    _ixWs.close();
+
+    std::cout << "[SYSTEM] WebSocket stopped." << std::endl;
 }
 
 

@@ -42,6 +42,9 @@ private:
     //Prevents T2 from touching the order book after shutdown begins.
     std::atomic<bool> _stopped{false}; //Set by Main thread T1 to Signal to T2 (WebSocket's internal thread) to stop 
 
+    // Protects callback execution against shutdown.
+    std::mutex _callbackMutex;
+
 public:
     GeminiClient(OrderBook& book, BestBidAsk& tob, std::mutex& mtx, std::atomic<bool>& done);
 

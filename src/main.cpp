@@ -157,11 +157,14 @@
              client.stop();
 
             // Wait for the ixwebsocket background thread to finish its last callback
-             std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // std::this_thread::sleep_for(std::chrono::milliseconds(100)); //Implemented in GeminiClient::stop() with mutex lock
 
              //The problem: book.clear() is called while T2 might still be running. book.clear() iterates over the maps 
              //to destroy nodes. If T2 is simultaneously trying to insert into those maps (via applyToSide), the map's 
              //internal red-black tree pointers will be corrupted, leading to a Segfault even before the Arena is reset.
+
+             //Solution is to use a mutex to ensure that T2 has finished executing any callbacks before we call book.clear(), 
+             //which is done in GeminiClient::stop(), which we call above
              book.clear(); // Explicitly destroy map nodes within the memory pool          
          }
         }
