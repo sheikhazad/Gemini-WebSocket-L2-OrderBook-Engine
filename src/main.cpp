@@ -9,8 +9,8 @@
  * 2. Inner Loop: Manages the 'Trading Session'. It monitors network health and telemetry, 
  *    breaking only on fatal errors or 5-minute disconnects (which can be configured).
  * * MEMORY STRATEGY: 
- * We use Polymorphic Memory Resources (PMR) to keep all hot-path allocations
- * within a pre-allocated 1 MB block. This avoids the non-deterministic 
+ * We use PMR to keep the order-book map allocations within a pre-allocated 1 MB block. 
+ * WebSocket and JSON processing still use their own allocation mechanisms. This reduces the non-deterministic 
  * latency spikes associated with heap allocations (malloc/free).
  */
 

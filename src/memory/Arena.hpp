@@ -275,8 +275,15 @@ public:
 
     }
 
-    ~Arena() {
+
+    ~Arena()
+    {
+        _uprPool.reset();
+        _monitor.reset();
+        _mbr.reset();
+
         std::free(_buffer);
+        _buffer = nullptr;
     }
 
     /**

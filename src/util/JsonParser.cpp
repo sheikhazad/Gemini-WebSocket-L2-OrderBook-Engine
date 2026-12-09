@@ -1,13 +1,16 @@
 #include <fast_float/fast_float.h>
 #include "JsonParser.hpp"
 
+
 bool JsonParser::parseGeminiMessage(const std::string& ixWsMsg, nlohmann::json& jsonMsg)
 {
-    try { 
-        jsonMsg = nlohmann::json::parse(ixWsMsg); 
+    try {
+        jsonMsg = nlohmann::json::parse(ixWsMsg);
         return true;
     }
-    catch (...) { return false; } // Ignore parse errors for simplicity. In production, we should log or handle this properly.
+    catch (const nlohmann::json::parse_error&) {
+        return false;
+    }
 }
 
 void JsonParser::processGeminiMessage(const nlohmann::json& jsonMsg, OrderBook& book) {

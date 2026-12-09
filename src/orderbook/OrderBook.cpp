@@ -16,10 +16,10 @@ OrderBook::OrderBook(MonitoredResource* monitor, std::pmr::unsynchronized_pool_r
         std::abort();
     }
     if (!uprPool) {
-        std::cout << "[ALLOC] Design‑1 active: Monotonic + Monitor (no pool layer)\n\n";
+        std::cout << "[ALLOC] Design‑1 active: std::pmr::map -> MonitoredResource -> MBR -> FixedBuffer (no UPR layer)\n\n";
     }
     else{
-        std::cout << "[ALLOC] Design‑2 active: Pool → Monitor → Monotonic (hybrid allocator stack)\n\n";
+        std::cout << "[ALLOC] Design‑2 active: std::pmr::map -> UPR -> MonitoredResource -> MBR -> FixedBuffer (hybrid allocator stack)\n\n";
     }
 }
 
