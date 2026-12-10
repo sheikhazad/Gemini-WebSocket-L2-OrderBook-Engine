@@ -197,29 +197,24 @@ allocation behaviour.
 
 ### 4.3 Combined Design Advantage
 
-While monotonic_buffer_resource (MBR) is the fastest per allocation and
-unsynchronized_pool_resource (UPR) is more memory‑efficient in isolation,
-combining them overcomes the limitations of each:
+The combination of std::pmr::monotonic_buffer_resource (MBR) and std::pmr::unsynchronized_pool_resource (UPR) provides fast allocation and efficient memory reuse.
 
-• MBR provides deterministic, O(1) pointer‑bump upstream allocations.  
-• UPR absorbs high‑churn small allocations via free‑lists, preventing monotonic
-  runaway.  
-• **MonitoredResource** :
-`MonitoredResource` tracks cumulative upstream allocation usage requested from the monotonic resource. 
- It does not represent the exact number of live order-book nodes or currently occupied pool blocks.
+# Why use MBR beneath UPR? #
+Although UPR manages its own pools, it still needs an upstream memory resource when it requires additional blocks. MBR provides that resource, allocating memory efficiently from our fixed Arena without requiring us to implement custom allocation and alignment logic.
 
- Since the monotonic resource does not reclaim individual allocations, the tracked usage represents cumulative Arena consumption since the last reset. The pool resource reuses previously allocated blocks, allowing this consumption to stabilise after warm-up under workloads where the pool can satisfy subsequent allocations from its existing capacity.
+- MBR provides fast bump-pointer allocation from the fixed Arena.
+- UPR manages small allocations using size-based pools and free-lists, reusing previously allocated blocks instead of repeatedly requesting new memory.
+- MonitoredResource tracks cumulative memory requested from the MBR, providing visibility into Arena consumption since the last reset. It does not measure live allocations or currently occupied pool blocks.
 
+Because MBR does not reclaim individual allocations, memory returned by the order book is not returned to the Arena. UPR helps control this growth by recycling blocks within its pools. Once the pools have sufficient capacity for the workload, upstream memory consumption can stabilise.
 
-The combined chain delivers:
+# Key benefits: 
+- Fast, low-overhead allocation.
+- Efficient reuse of small memory blocks.
+- Predictable memory usage within the fixed Arena capacity.
+- No general-heap fallback when the Arena is exhausted.
 
-• deterministic latency (no heap)  
-• stable memory footprint (no monotonic exhaustion)  
-• high throughput (UPR reuse + MBR upstream)  
-• safe long‑running behaviour without restarts  
-
-Heap allocations may still occur during initialization (e.g., container setup or library internals), 
-but the steady-state hot path remains fully arena-backed.
+The PMR order-book allocation path remains Arena-backed during steady-state operation. This does not imply that every part of the application is heap-free; JSON parsing, logging and other library operations may still allocate from the general heap.- 
 
 ### 4.4 Alignment Requirements
 
