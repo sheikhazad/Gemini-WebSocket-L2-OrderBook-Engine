@@ -50,7 +50,7 @@ The engine follows a single-writer architecture. The WebSocket network thread ha
 
 2.1 High-Level Architecture
 
-Refer to Flow Diagram
+Refer to Design/Architecture_Diagram.png
 
 2.2 Architectural Responsibilities
 
@@ -109,7 +109,7 @@ more important than peak throughput. `std::pmr::map` provides that stability.
 --------------------------------------------------------------------------------
 4. Memory Architecture — Layered PMR Allocator Stack
 --------------------------------------------------------------------------------
-
+- Diagram: Refer to Design/Memory_Architecture_Diagram.png
 ### 4.1 Motivation
 
 Node‑based containers allocate one heap node per element. Under high update
@@ -329,6 +329,8 @@ This single-writer model avoids mutex contention on the normal order-book update
 Output is currently performed on T2 to preserve message ordering and avoid introducing another processing thread. If output becomes a measurable source of latency, it can be decoupled later.
 
 ### 6.3 Callback Synchronisation and Shutdown
+
+- Refer to Design/Shutdown_Sequence_Diagram.png
 
 The application uses a callback mutex (`_callbackMutex`) to coordinate WebSocket callback execution with shutdown initiated by the main thread.
 
