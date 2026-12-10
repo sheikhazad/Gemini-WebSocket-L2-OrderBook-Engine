@@ -1,569 +1,495 @@
+# Design — Gemini BTCUSD Order Book Reconstruction Engine (C++20)
 
-================================================================================
-Design — Gemini BTCUSD Orderbook Reconstruction Engine (C++20)
-================================================================================
-A real-time Level-2 order book reconstruction engine for BTCUSD built in C++20,
-designed for deterministic latency and stable memory usage under continuous
-market data streams.
+## Project Overview
 
-The system consumes Gemini WebSocket L2 data, applies incremental updates, and
-maintains an allocator-aware in-memory order book optimized for real-time workloads.
+A real-time Level-2 order-book reconstruction engine for BTCUSD, built in C++20.
 
+The engine consumes Gemini WebSocket market data, processes snapshots and incremental updates, and maintains a sorted in-memory order book. It uses a single-writer architecture and a layered PMR allocator stack to provide predictable allocation behaviour and controlled memory usage.
 
-Arena supports two allocator chains:
+The Arena supports two allocator configurations:
 
-Design-1 (Monitor + Monotonic)  
-Design-2 (unsynchronized_pool_resource + Monitor + Monotonic)
+- **Design-1:** MonitoredResource + Monotonic Buffer Resource.
+- **Design-2:** Unsynchronized Pool Resource + MonitoredResource + Monotonic Buffer Resource.
 
-In production configuration (Design-2), memory usage stabilises at:
+Design-2 is the production configuration.
 
-• ~5.88% in Docker  
-• ~6.42% on macOS  
+**Observed memory usage with a 1 MB Arena:**
 
-under continuous runtime (tested over 3 days with 1MB arena), demonstrating
-that pool-based allocation eliminates monotonic growth and removes the need 
-for forced restarts under observed workloads in this configuration.
+- Docker: approximately 5.88%.
+- macOS: approximately 6.42%.
 
---------------------------------------------------------------------------------
-1. Requirements
---------------------------------------------------------------------------------
+These figures remained stable during 1-week continuous test run. They demonstrate the effectiveness of pool-based allocation under the tested workload, rather than guaranteeing the same footprint for every workload or environment.
 
-The engine:
+---
 
-• Connect to Gemini’s WebSocket feed  
-• Subscribe to BTCUSD  
-• Reconstruct a live price‑level order book from incremental updates  
-• Insert, update, and delete price levels deterministically  
-• Emit top‑of‑book only when any of the four values (bid/bid quantity/ask/ask quantity) change  
-• Process all events in a message before evaluating top‑of‑book  
-• Run continuously with stable memory usage  
+## 1. System Requirements
 
-Gemini sends an initial snapshot followed by incremental deltas. The system
-applies these updates in order and maintains a sorted representation of the book.
+The engine is designed to:
 
---------------------------------------------------------------------------------
-2. Overall System Architecture
---------------------------------------------------------------------------------
-The engine follows a single-writer architecture. The WebSocket network thread handles incoming market data and performs all order-book operations, while the main thread manages application lifecycle, monitoring and recovery.
+- Connect to Gemini's WebSocket market-data feed.
+- Subscribe to BTCUSD.
+- Reconstruct a live Level-2 price-level order book.
+- Process incremental insertions, updates and deletions.
+- Maintain sorted bid and ask sides.
+- Calculate and emit top-of-book only when bid, bid quantity, ask or ask quantity changes.
+- Process all events in a message before evaluating top-of-book.
+- Run continuously with controlled memory usage.
 
-The engine follows a single-writer architecture. The WebSocket network thread handles incoming market data and performs all order-book operations, while the main thread manages application lifecycle, monitoring and recovery.
+Gemini provides an initial snapshot followed by incremental updates. The engine applies these updates in order to maintain its local representation of the market.
 
-2.1 High-Level Architecture
+---
 
-Refer to Design/Architecture_Diagram.png
+## 2. System Architecture
 
-2.2 Architectural Responsibilities
+The engine follows a **single-writer architecture**. The WebSocket network thread handles incoming market data and performs all order-book operations. The main thread manages application lifecycle, monitoring and recovery.
 
-T1 — Main Thread
+### 2.1 High-Level Architecture
+
+Refer to `Design/Architecture_Diagram.png`.
+
+### 2.2 Thread Responsibilities
+
+**T1 — Main Thread**
+
 - Starts and stops WebSocket sessions.
 - Monitors application health and memory usage.
 - Coordinates session recovery and Arena reset.
 - Ensures dependent objects are destroyed in the correct order.
 
-T2 — WebSocket Network Thread
+**T2 — WebSocket Network Thread**
+
 - Receives Gemini WebSocket messages.
-- Executes the message callback.
+- Executes the registered message callback.
 - Parses JSON and applies incremental order-book updates.
 - Calculates and compares top-of-book.
-- Emits output when the relevant values change.
+- Emits output when relevant values change.
 
-Memory Subsystem
-- Provides fixed-capacity, aligned memory for order-book allocations.
-- Uses unsynchronized_pool_resource to recycle small allocations.
+**Memory Subsystem**
+
+- Provides a fixed-capacity, aligned Arena.
+- Uses UPR to recycle small allocations.
 - Uses MonitoredResource to track upstream allocation usage.
-- Uses monotonic_buffer_resource over the fixed Arena buffer.
+- Uses MBR to allocate from the fixed Arena.
 
-The order book has a single writer: T2. The main thread does not directly modify the order book while the WebSocket session is active.
+Only T2 modifies the order book while a WebSocket session is active. This avoids mutex contention on the normal order-book update path.
 
---------------------------------------------------------------------------------
-3. Order Book Data Structure
---------------------------------------------------------------------------------
+---
 
-### 3.1 Container Choice — std::pmr::map
+## 3. Order Book Design
 
-A Level‑2 order book requires:
+### 3.1 Container Choice — `std::pmr::map`
 
-• strict price ordering  
-• fast insert/update/delete  
-• stable iterators  
-• predictable behaviour under bursty update patterns  
+The order book uses two `std::pmr::map` containers: one for bids and one for asks.
 
-`std::pmr::map` (red‑black tree) satisfies these constraints:
+A Level-2 order book requires:
 
-• O(log N) insertion and deletion  
-• iterator stability (critical for best‑bid/best‑ask tracking)  
-• no O(N) shifting as in vector‑backed containers  
-• predictable tail latency during high‑volatility bursts  
+- Strict price ordering.
+- Efficient insertion, update and deletion.
+- Stable iterators.
+- Predictable behaviour under frequent updates.
 
-### 3.2 Why not flat_map?
+A map is a node-based red-black tree that provides:
 
-Vector‑backed sorted containers suffer from:
+- O(log N) insertion and deletion.
+- Stable iterators, except for erased elements.
+- No element shifting during insertion or deletion.
+- Efficient access to the best bid and ask through the ordered ends of the maps.
 
-• O(N) insertion due to shifting  
-• unpredictable reallocations  
-• latency spikes under high churn  
+### 3.2 Why Not `flat_map`?
 
-For real‑time market‑data workloads, consistency and tail‑latency stability are
-more important than peak throughput. `std::pmr::map` provides that stability.
+Vector-backed sorted containers can provide good cache locality, but insertion and deletion may require O(N) element movement.
 
---------------------------------------------------------------------------------
-4. Memory Architecture — Layered PMR Allocator Stack
---------------------------------------------------------------------------------
-- Diagram: Refer to Design/Memory_Architecture_Diagram.png
+Under high update churn, this can introduce latency spikes. The node-based map is therefore preferred for this workload, where predictable update behaviour and iterator stability are important.
+
+---
+
+## 4. Memory Architecture — Layered PMR Allocator Stack
+
+Refer to `Design/Memory_Architecture_Diagram.png`.
+
 ### 4.1 Motivation
 
-Node‑based containers allocate one heap node per element. Under high update
-rates this leads to:
+Node-based containers allocate memory for individual elements. Frequent insertion and deletion can introduce allocator overhead, fragmentation and unpredictable allocation latency.
 
-• fragmentation  
-• allocator jitter  
-• unpredictable latency  
-• degraded cache locality  
+The engine uses a layered PMR allocator stack to manage order-book node allocations through a pre-allocated Arena.
 
-To avoid this, the engine uses a layered PMR allocator stack:
+**Production allocation chain — Design-2:**
 
-    std::pmr::monotonic_buffer_resource
-        ↑
-    MonitoredResource (usage tracking)
-        ↑
-    std::pmr::unsynchronized_pool_resource (optional)
-        ↑
-    std::pmr::map
+```text
+std::pmr::map
+      |
+      v
+std::pmr::unsynchronized_pool_resource
+      |
+      v
+MonitoredResource
+      |
+      v
+std::pmr::monotonic_buffer_resource
+      |
+      v
+Fixed aligned 1 MB Arena
+      |
+      v
+std::pmr::null_memory_resource
+```
 
-This design serves `std::pmr::map` node allocations from a pre-allocated Arena through the layered PMR resource stack. The pool resource recycles small allocations, reducing dependence on the general-purpose allocator during steady-state order-book updates.
+The pool reuses suitable blocks for small allocations, reducing the need to request additional memory from the monotonic upstream resource.
 
-The allocator design provides predictable allocation behaviour within the configured Arena capacity. Other operations, including JSON parsing and output, may still perform allocations outside the Arena.
+The null upstream resource prevents the MBR from falling back to general-purpose heap allocation when the fixed Arena is exhausted. An exhausted allocation therefore fails rather than silently allocating from the heap.
 
-### 4.2 Design‑1 vs Design‑2
+This guarantee applies to the PMR order-book allocation path, not necessarily to every operation in the application.
 
-#### Design‑1 — Monotonic + Monitor
+### 4.2 Design-1 vs Design-2
 
-Fastest per allocation in isolation:
+#### Design-1 — Monotonic + Monitor
 
-    std::pmr::map
-        ↓
-    MonitoredResource
-        ↓
-    std::pmr::monotonic_buffer_resource
-        ↓
-    fixed aligned buffer
-        ↓
-    std::pmr::null_memory_resource (no heap fallback)
-
-Characteristics:
-
-• O(1) bump‑pointer allocation  
-• zero free‑list overhead  
-• no reclamation: upstream pointer only moves forward  
-
-Under real market-data churn, the monotonic upstream advances continuously with
-no reclamation. Arena usage increases steadily (e.g., 30% → 90%), eventually
-forcing compaction or restart due to lack of available space.
-
-#### Design‑2 — Pool + Monitor + Monotonic
-
-Hybrid chain:
-
-    std::pmr::map
-        ↓
-    std::pmr::unsynchronized_pool_resource
-        ↓
-    MonitoredResource
-        ↓
-    std::pmr::monotonic_buffer_resource
-        ↓
-    fixed aligned buffer
+```text
+std::pmr::map
+      |
+      v
+MonitoredResource
+      |
+      v
+std::pmr::monotonic_buffer_resource
+      |
+      v
+Fixed aligned Arena
+      |
+      v
+std::pmr::null_memory_resource
+```
 
 Characteristics:
 
-• small, frequent allocations are recycled from pool free‑lists  
-• monotonic upstream is barely touched after warm‑up  
-• arena usage remains effectively flat over time under sustained real-world workloads, 
-  after initial order book construction from the snapshot  
+- Very fast O(1) bump-pointer allocation.
+- Minimal allocator overhead.
+- Individual deallocations do not reclaim memory.
+- The upstream allocation position only moves forward until the resource is reset.
 
-Real‑world behaviour:
+Under frequent order-book churn, erased map nodes do not return memory to the monotonic resource. New insertions continue consuming Arena capacity, potentially leading to exhaustion.
 
-• Under Docker, the engine stabilises at ~5.88% arena usage.  
-• Under native execution, it stabilises at ~6.42% arena usage.  
+#### Design-2 — Pool + Monitor + Monotonic
 
-The small variance reflects normal differences in allocator metadata layout and
-platform alignment. In both environments, the footprint remains effectively
-constant, confirming that the pool layer absorbs high‑churn allocation patterns
-and prevents monotonic upstream growth.
+```text
+std::pmr::map
+      |
+      v
+std::pmr::unsynchronized_pool_resource
+      |
+      v
+MonitoredResource
+      |
+      v
+std::pmr::monotonic_buffer_resource
+      |
+      v
+Fixed aligned Arena
+```
 
-Design-2 is therefore the default configuration for long-running market-data
-workloads, as it provides stable memory usage without sacrificing deterministic
-allocation behaviour.
+Characteristics:
+
+- UPR manages small allocations through size-based pools and free-lists.
+- Deallocated map nodes can be reused by subsequent allocations.
+- MBR supplies additional memory to the pool when required.
+- Upstream allocation can stabilise once the pool has sufficient capacity for the workload.
+
+**Observed results with a 1 MB Arena:**
+
+| Environment | Observed Arena usage |
+|---|---:|
+| Docker | ~5.88% |
+| macOS | ~6.42% |
+
+Design-2 is the production configuration because it combines fast upstream allocation with reusable pool blocks, providing stable memory consumption under the tested workload.
 
 ### 4.3 Combined Design Advantage
 
-The combination of std::pmr::monotonic_buffer_resource (MBR) and std::pmr::unsynchronized_pool_resource (UPR) provides fast allocation and efficient memory reuse.
+**Why use MBR beneath UPR?**
 
-# Why use MBR beneath UPR? #
-Although UPR manages its own pools, it still needs an upstream memory resource when it requires additional blocks. MBR provides that resource, allocating memory efficiently from our fixed Arena without requiring us to implement custom allocation and alignment logic.
+Although UPR manages its own pools, it still needs an upstream resource when it requires additional blocks. MBR provides that resource by allocating from the fixed Arena, without requiring custom allocation and alignment logic.
 
-- MBR provides fast bump-pointer allocation from the fixed Arena.
-- UPR manages small allocations using size-based pools and free-lists, reusing previously allocated blocks instead of repeatedly requesting new memory.
-- MonitoredResource tracks cumulative memory requested from the MBR, providing visibility into Arena consumption since the last reset. It does not measure live allocations or currently occupied pool blocks.
+The three allocator layers have distinct responsibilities:
 
-Because MBR does not reclaim individual allocations, memory returned by the order book is not returned to the Arena. UPR helps control this growth by recycling blocks within its pools. Once the pools have sufficient capacity for the workload, upstream memory consumption can stabilise.
+- **UPR:** Reuses small allocations through its pools and free-lists.
+- **MonitoredResource:** Tracks cumulative upstream allocation usage requested from the MBR. It does not measure live order-book nodes or currently occupied pool blocks.
+- **MBR:** Provides fast bump-pointer allocation from the fixed Arena.
 
-# Key benefits: 
+Because MBR does not reclaim individual allocations, memory returned by the order book is not returned to the Arena. UPR reduces this growth by recycling blocks internally. Once its pools have sufficient capacity, upstream Arena consumption can stabilise.
+
+**Key benefits:**
+
 - Fast, low-overhead allocation.
 - Efficient reuse of small memory blocks.
-- Predictable memory usage within the fixed Arena capacity.
+- Predictable memory usage within the configured Arena capacity.
 - No general-heap fallback when the Arena is exhausted.
 
-The PMR order-book allocation path remains Arena-backed during steady-state operation. This does not imply that every part of the application is heap-free; JSON parsing, logging and other library operations may still allocate from the general heap.- 
+JSON parsing, logging and other library operations may still allocate from the general heap.
 
 ### 4.4 Alignment Requirements
 
-PMR upstream memory must be properly aligned.
+The Arena must provide a suitably aligned starting address for the PMR allocations it supports.
 
-• std::byte has alignment = 1  
-• std::vector<std::byte> and new[] do not guarantee max_align_t alignment  
+The implementation uses:
 
-If a monotonic_buffer_resource is constructed on top of such a buffer, it may
-return misaligned pointers to downstream containers (e.g., map nodes), leading
-to undefined behaviour and potential crashes under load.
+```cpp
+std::aligned_alloc(Constants::CACHE_LINE, alignedSize);
+```
 
-Arena therefore uses:
+The allocation size is rounded up to a multiple of the requested alignment, as required by `std::aligned_alloc`.
 
-    std::aligned_alloc(Constants::CACHE_LINE, alignedSize);
+Using an explicitly aligned Arena provides a known alignment boundary for the allocator stack and downstream map-node allocations.
 
-where alignedSize is rounded up to a cache‑line multiple. This guarantees
-alignment suitable for all PMR allocations.
+### 4.5 Warm-Buffer Behaviour
 
-### 4.5 Warm‑Buffer Behaviour
+Before constructing the pool resource, the Arena buffer is zero-filled:
 
-Before constructing the pool resource, the arena buffer is zero‑filled:
+```cpp
+std::fill(_buffer,
+          _buffer + _cacheAlignedSize,
+          std::byte{0});
+```
 
-    std::fill(_buffer, _buffer + _cacheAlignedSize, std::byte{0});
+This:
 
-Rationale:
+- Touches the buffer pages before the hot path, helping avoid first-touch page faults during normal processing.
+- Ensures the buffer is initialised before allocator construction.
+- Avoids overwriting pool metadata, which may be created during pool construction.
 
-• ensures physical pages are mapped before the hot path  
-• avoids page faults during trading  
-• prevents overwriting pool metadata (the pool allocates internal structures
-  during its constructor; zeroing after pool construction would corrupt them)
+The buffer must not be zero-filled again after constructing the pool.
 
-### 4.6 Reset Ordering (Critical)
+### 4.6 Allocator Reset Ordering
 
-Reset must occur in this order:
+The allocator resources must be reset in dependency order:
 
-1. destroy pool (`_uprPool.reset()`)  
-2. release monotonic buffer (`_mbr->release()`)  
-3. reconstruct monitor (`_monitor = std::make_unique<MonitoredResource>(...)`)  
-4. reconstruct pool on top of the fresh monitor  
+1. Destroy the pool: `_uprPool.reset()`.
+2. Release the monotonic buffer: `_mbr->release()`.
+3. Reconstruct `MonitoredResource`.
+4. Reconstruct the pool on top of the fresh monitoring resource.
 
-If the monotonic buffer is reset before destroying the pool, the pool may retain 
-pointers into the old address range and later reuse them, causing undefined behaviour.
+The pool must be destroyed before releasing the memory beneath it. Otherwise, it may retain internal references to memory that has already been reset.
 
-This design represents a trade-off: a small increase in allocation overhead
-in exchange for long-term memory stability and predictable behaviour under
-continuous high-frequency updates.
+All containers using these resources must also be destroyed before the underlying Arena is reset.
 
---------------------------------------------------------------------------------
-5. Update Processing Model
---------------------------------------------------------------------------------
+---
 
-Each WebSocket message may contain multiple price‑level updates.
+## 5. Market Data Processing
 
-Processing steps:
+Each WebSocket message may contain multiple price-level events.
 
-1. Parse the message JSON and extract the events array.  
-2. For each event:
-   • If quantity > 0: insert or update the price level.  
-   • If quantity == 0: erase the price level.  
-3. After all events in the message are applied:
-   • compute new best bid and best ask from the maps  
-   • compare against cached previous best bid/ask  
-   • emit a line only if any of the four values changed  
+**Processing sequence:**
 
-This ensures:
+1. Parse the JSON message and extract its events.
+2. Process every event:
+   - Quantity greater than zero: insert or update the price level.
+   - Quantity equal to zero: erase the price level.
+3. After all events have been applied:
+   - Calculate the new best bid and best ask.
+   - Compare them with the cached previous values.
+   - Emit output only if bid, bid quantity, ask or ask quantity has changed.
 
-• no redundant printing  
-• output reflects message‑level state, not intermediate noise  
-• top‑of‑book updates are event‑driven and minimal  
+This message-level processing avoids reporting intermediate states and prevents unnecessary output.
 
---------------------------------------------------------------------------------
-6. WebSocket Layer
---------------------------------------------------------------------------------
+---
+
+## 6. WebSocket and Session Lifecycle
 
 ### 6.1 Library Choice — IXWebSocket
 
-IXWebSocket is used for market‑data ingestion because it provides:
+IXWebSocket handles market-data ingestion and provides:
 
-• a clean threading model (dedicated network thread)  
-• built‑in reconnection logic  
-• correct handling of TLS, fragmentation, and keep‑alive  
-• minimal boilerplate for a client‑only use case  
+- A dedicated network thread.
+- Built-in reconnection support.
+- TLS and WebSocket fragmentation handling.
+- Ping and keep-alive functionality.
+- A straightforward client API.
 
-### 6.2 Threading Model
+### 6.2 Threading and Synchronisation
 
-IXWebSocket runs its own internal network thread (T2). Incoming messages are delivered to the registered callback on that thread.
-The application uses two primary threads:
+IXWebSocket delivers incoming messages through its registered callback on its internal network thread (T2).
 
-T1 — Main Thread
-- Handles application lifecycle and session orchestration.
-- Monitors memory usage and application health.
-- Initiates graceful WebSocket shutdown.
-- Coordinates OrderBook destruction and Arena reset.
+The main thread (T1) manages lifecycle operations, while T2 remains the sole writer to the order book.
 
-T2 — WebSocket Network Thread
-- Receives incoming WebSocket messages.
-- Executes the message callback.
-- Parses JSON and processes all events in each message.
-- Updates the bid and ask maps.
-- Calculates and compares top-of-book.
-- Produces output when the relevant values change.
+The callback mutex (`_callbackMutex`) is used exclusively for lifecycle synchronisation. It is not used to protect normal order-book updates between multiple writers.
 
-All order-book modifications are performed by T2. T1 does not access or modify the order book while the WebSocket session is active.
-This single-writer model avoids mutex contention on the normal order-book update path. Synchronisation is required only for coordinating callback execution and application shutdown.
-
-Output is currently performed on T2 to preserve message ordering and avoid introducing another processing thread. If output becomes a measurable source of latency, it can be decoupled later.
-
-### 6.3 Callback Synchronisation and Shutdown
-
-- Refer to Design/Shutdown_Sequence_Diagram.png
-
-The application uses a callback mutex (`_callbackMutex`) to coordinate WebSocket callback execution with shutdown initiated by the main thread.
-
-The mutex is not used to protect normal order-book operations between multiple writers. It is used exclusively as a lifecycle synchronisation mechanism.
-
-**Callback execution (T2):**
+**Callback execution — T2:**
 
 1. Acquire `_callbackMutex`.
 2. Check `_ready`, `_stopped` and `_done`.
-3. Return immediately if the client is not ready, shutdown has started, or processing has stopped.
+3. Return if the client is not ready or processing has stopped.
 4. Otherwise, process the message while holding the mutex.
-5. Release the mutex when the callback completes.
+5. Release the mutex when processing completes.
 
-**Shutdown (T1):**
+**Shutdown — T1:**
 
 1. Acquire `_callbackMutex`.
-2. Atomically set `_stopped = true`.
+2. Set `_stopped = true`.
 3. Release `_callbackMutex`.
 4. Call `IXWebSocket::stop()` and `IXWebSocket::close()`.
-5. Ensure WebSocket callback/thread activity has terminated before destroying dependent objects.
+5. Ensure callback and network-thread activity has terminated before destroying dependent objects.
 
-This coordination ensures that an already-running callback completes before shutdown is initiated. Callbacks that subsequently acquire the mutex observe `_stopped` and return without processing market data.
+This prevents shutdown from racing with an already-running callback. Subsequent callbacks that acquire the mutex see `_stopped` and return without processing market data.
 
-The callback mutex alone does not guarantee termination of the IXWebSocket network thread. The WebSocket library's shutdown semantics must also ensure that callback execution has finished before the client and its dependent resources are destroyed.
+The callback mutex alone does not guarantee termination of the IXWebSocket network thread. The library's shutdown semantics must also ensure that callbacks have finished before the client and its dependencies are destroyed.
 
-**Destruction order:**
+Output is currently performed on T2 to preserve message ordering and avoid introducing another processing thread. If output becomes a measurable source of latency, it can be decoupled later.
+
+### 6.3 Reconnection and Order-Book Recovery
+
+IXWebSocket supports automatic reconnection, but reconnecting the transport does not by itself guarantee that the local order book is synchronised with the exchange.
+
+A disconnection may result in missed incremental updates. Recovery must therefore restore a known book state before normal processing resumes.
+
+**Recovery sequence:**
+
+1. Detect the WebSocket disconnection.
+2. Re-establish the connection.
+3. Obtain a fresh exchange snapshot.
+4. Rebuild the local bid and ask maps.
+5. Resume incremental update processing from the synchronised state.
+
+The local order book must not be treated as authoritative after an interruption until synchronisation has been restored.
+
+### 6.4 Destruction Order
+
+Before a session is reset, dependent objects must be destroyed in the correct order:
 
 1. Stop WebSocket processing and ensure callback/thread termination.
 2. Destroy the WebSocket client.
 3. Destroy the OrderBook and its PMR containers.
-4. Reset the Arena only after all objects using its memory resources have been destroyed.
+4. Destroy or reset the allocator resources in dependency order.
+5. Reset the Arena only when no object can still access its memory.
 
-This prevents callbacks from accessing destroyed application objects or memory resources.
+This prevents callbacks or containers from accessing destroyed objects or invalid memory resources.
 
-### 6.4 Reconnection and Order-Book Recovery
+---
 
-The WebSocket client supports automatic reconnection.
-A network interruption can invalidate the local order-book state if updates were missed while disconnected. Therefore, reconnection must be treated as a potential loss of synchronisation.
+## 7. Memory Management and Recovery
 
-The recovery process is:
+The engine uses a configurable fixed-size Arena. The current test configuration uses 1 MB, controlled by `Constants::ARENA_SIZE_MB`.
 
-1. Detect WebSocket disconnection.
-2. Allow the WebSocket client to reconnect.
-3. Obtain a fresh order-book snapshot from the exchange.
-4. Rebuild the local bid and ask maps from the snapshot.
-5. Resume processing incremental updates.
+A tiered strategy manages order-book depth and responds to increasing monitored Arena usage. Thresholds and limits are configurable through `Constants.hpp`.
 
-The local order book must not be treated as authoritative after a connection interruption until it has been synchronised with a fresh exchange snapshot.
+### 7.1 Tiered Memory-Pressure Strategy
 
-This ensures that the reconstructed order book reflects the exchange state rather than continuing from potentially incomplete data.
+| Tier | Trigger (default) | Action |
+|---|---:|---|
+| 1 — Passive Filter | Always active (0%) | Reject price levels more than 1% from the mid-price. |
+| 2 — Standard Cull | Above 75% | Remove levels more than 0.2% from the best bid or ask. |
+| 3 — Aggressive Cull | Above 80% | Remove levels more than 0.1% from the best bid or ask. |
+| 4 — Hard Level Cap | Always active (0%) | Enforce a maximum of 1,000 price levels across both sides. |
+| 5 — Order-Book Compaction | Above 85% | Retain the top 100 levels on each side, clear the maps and reinsert them. |
+| 6 — Fail-Safe Restart | Above 90% | Stop the session, destroy dependent objects, reset the Arena and start a fresh session. |
 
---------------------------------------------------------------------------------
-7. Memory Control & Defense‑in‑Depth
---------------------------------------------------------------------------------
+The thresholds, distance limits, maximum depth and top-N retention values are configurable.
 
-The engine operates within a fixed‑size arena (I tested with 1 MB. It's configurable in Constants::ARENA_SIZE_MB). 
-To maintain predictable behaviour over long‑running sessions, it uses a tiered memory‑pressure strategy.
+**Tier 1 — Mid-price filtering**
 
-### 7.1 Tiered Strategy Overview  
-All memory‑management tiers are fully configurable via `Constants.hpp`.
+Uses the mid-price as a symmetric reference to reject deep price levels before they enter the order book.
 
-Tier 1 — Passive Filter (Always Active, configurable)  
-• Trigger: `TRIGGER_USAGE_TIER_1` (default = 0.0 → always active)  
-• Mechanism: passive filter  
-• Reference: mid‑price  
-• Action: reject price levels more than `THRESHOLD_TIER_1` (default = 1%) away from mid  
-• Purpose: prevent deep, non‑actionable levels from entering the Arena and reduce noise
+**Tiers 2 and 3 — Best-price culling**
 
-Tier 2 — Standard Cull (> `TRIGGER_USAGE_TIER_2`%, configurable)  
-• Trigger: `TRIGGER_USAGE_TIER_2` (default = 75%)  
-• Mechanism: standard culling  
-• Reference: best bid / best ask  
-• Action: remove levels farther than `THRESHOLD_TIER_2` (default = 0.2%) from best price  
-• Purpose: maintain a focused book around the top of book when memory usage rises
+Use the best bid and best ask as reference points. The progressively tighter thresholds retain the most relevant market depth as memory pressure increases.
 
-Tier 3 — Aggressive Cull (> `TRIGGER_USAGE_TIER_3`%, configurable)  
-• Trigger: `TRIGGER_USAGE_TIER_3` (default = 80%)  
-• Mechanism: aggressive culling  
-• Reference: best bid / best ask  
-• Action: remove levels farther than `THRESHOLD_TIER_3` (default = 0.1%) from best price  
-• Purpose: preserve only the most actionable levels under high pressure
+**Tier 4 — Hard level cap**
 
-Tier 4 — Hard Level Cap (> `TRIGGER_USAGE_TIER_4`%, both threshold and cap configurable)  
-• Trigger: `TRIGGER_USAGE_TIER_4` (default = 0.0 → always active unless changed)  
-• Mechanism: memory‑aware structural pruning  
-• Action:
-  - enforce a maximum total number of price levels across both sides combined  
-    (`bids + asks > MAX_PRICE_LEVELS`, default = 1000)  
-  - prune the farthest levels until depth ≤ `MAX_PRICE_LEVELS`  
-• Purpose: lightweight alternative to compaction; bounds structural size when memory usage begins to rise
+Limits the total number of bid and ask price levels. The farthest levels are pruned until the combined depth is within `MAX_PRICE_LEVELS`.
 
-Tier 5 — Order-Book Compaction (> `TRIGGER_USAGE_TIER_5`%, top-N configurable)  
-• Trigger: `TRIGGER_USAGE_TIER_5` (default = 85%)  
-• Mechanism: logical order-book compaction  
-• Action:
-  - snapshot the top `TOP_N` levels (default = 100) from both sides
-  - clear the existing bid and ask maps
-  - reinsert the retained price levels  
-• Purpose: reduce the number of active price levels and retain the most relevant market depth.
+**Tier 5 — Logical compaction**
 
-This operation does not release the underlying pool resource or reset the Arena. The pool may reuse previously allocated nodes, but the upstream Arena allocation is not reclaimed by this operation.
+Snapshots the top N levels from both sides, clears the existing maps and reinserts the retained levels.
 
-Tier 6 — Fail‑Safe Restart (> `TRIGGER_USAGE_TIER_6`%, configurable)  
-• Trigger: `TRIGGER_USAGE_TIER_6` (default = 90%)  
-• Mechanism: full session restart  
-• Action:
-  - break out of the processing loop  
-  - destroy OrderBook + WebSocket  
-  - reset the Arena  
-  - start a fresh session  
-• Purpose: guarantee deterministic recovery and prevent `std::bad_alloc` in the hot path
+Because UPR can reuse deallocated map nodes, reinsertion may be satisfied from existing pool capacity. However, Tier 5 does not release the pool or reclaim memory from MBR. It reduces active book depth, not the underlying Arena allocation footprint.
 
+**Tier 6 — Fail-safe restart**
 
-### 7.2 Hysteresis and Stability
+Performs a complete session reset when monitored usage reaches the configured critical threshold. This is the mechanism that reconstructs the allocator chain and resets cumulative monitoring usage.
 
-Hysteresis thresholds are configured to prevent repeated activation of memory-pressure actions.
+### 7.2 Hysteresis and Monitoring
 
-The monitored usage is cumulative upstream Arena allocation usage. Individual map-node deallocations and order-book culling do not reduce this counter because the monotonic resource does not reclaim individual allocations.
+Monitored usage represents cumulative upstream allocation consumption, not live memory usage.
 
-The configured `HYSTERESIS_RESET` threshold is therefore a reset condition for the monitoring state, not a measurement of reclaimed live memory.
+Individual map-node deallocations and order-book culling do not reduce the counter because MBR does not reclaim individual allocations.
 
-A full reset of the monitoring counter occurs when the Arena monitoring resources are reconstructed during session recovery.
+Consequently, the configured `HYSTERESIS_RESET` value controls monitoring or tier-reset behaviour; it does not indicate that Arena memory has been reclaimed.
+
+The cumulative monitoring counter is reset when the monitoring resource is reconstructed during session recovery.
 
 ### 7.3 Reference Anchors
 
-Different tiers use different reference anchors:
+The memory-control tiers use two different reference points:
 
-• Mid‑price anchor:
-  - used for Tier 1 filtering  
-  - provides a symmetric, fair‑value boundary that remains stable even when
-    the spread widens  
+- **Mid-price:** Used by Tier 1 to apply a symmetric boundary around the market midpoint.
+- **Best bid / best ask:** Used by Tiers 2 and 3 to preserve the most actionable price levels near the top of the book.
 
-• Best‑price anchor:
-  - used for Tier 2 and Tier 3 culling  
-  - protects the levels most likely to trade while discarding deep, low‑value
-    depth  
+### 7.4 Stress-Test Observations
 
+With Design-1 (Monotonic + Monitor, without UPR), frequent allocation churn continually advances the monotonic upstream allocation position. Under a small Arena configuration, usage can rise rapidly and eventually cause allocation failure.
 
-### 7.4 Order-Book Compaction (Tier 5)
+A Tier-6 threshold set too high, such as 90%, may not leave sufficient headroom for a large allocation or burst of new price levels before the watchdog can initiate a restart. Design-1 therefore requires a more conservative restart threshold under constrained memory conditions.
 
-Tier 5 reduces the active order-book depth when memory pressure crosses the configured threshold.
+With Design-2 (Pool → Monitor → Monotonic), UPR reuses small allocations and upstream Arena consumption stabilised around 5.88% in Docker and 6.42% on macOS during 1-week test run.
 
-The operation:
+This significantly reduces the observed risk of monotonic growth under the tested workload. However, the fixed Arena limit and fail-safe recovery remain important safeguards.
 
-1. Snapshots the top N bid and ask levels.
-2. Clears the existing order-book maps.
-3. Reinserts the retained levels.
+---
 
-Because the order book uses `unsynchronized_pool_resource`, deallocated map nodes can be reused by subsequent insertions.
+## 8. Project Structure
 
-However, this operation does not release the pool's internal allocations or reclaim memory from the monotonic upstream resource. It is therefore a reduction in active order-book size, not a full Arena compaction or memory reset.
-
-Full memory reclamation requires destroying all containers using the resource, followed by resetting or reconstructing the allocator chain.
-
-### 7.5 Stress Test Note
-
-During stress testing with a very small arena (e.g., 1MB) under **Design‑1
-(Monotonic + Monitor, no pool)**, triggering the Tier‑6 fail‑safe restart too
-late (e.g., above ~90% usage) can lead to allocation failures. In this mode,
-all allocations advance the monotonic upstream pointer, and there is no pool
-reuse to absorb churn. Once the remaining headroom is too small, even a single
-large allocation (e.g., a burst of new price levels) can exhaust the arena
-before the watchdog threshold is reached.
-
-For such constrained environments when running Design‑1, the Tier‑6 trigger
-must be configured lower to preserve enough breathing room for safe operation.
-
-Under **Design‑2 (Pool → Monitor → Monotonic)**, the allocator stack stabilises
-around a low steady‑state usage (≈5.88% in Docker, ≈6.42% native), and this
-pathological behaviour does not occur in practice. The pool layer recycles
-small allocations, preventing monotonic runaway and keeping the arena usage
-effectively flat over long‑running sessions.
-
-
---------------------------------------------------------------------------------
-8. Orchestration & Session Lifecycle
---------------------------------------------------------------------------------
-
-The application is wrapped in an outer orchestrator loop. If a session exceeds
-critical memory limits or encounters unrecoverable network issues, the
-orchestrator performs a hard reset:
-
-1. graceful shutdown of the WebSocket client  
-2. destruction of the OrderBook (releasing map nodes)  
-3. reset of the arena pointer to the start of the buffer  
-4. re‑initialization of a fresh trading session  
-
-This design favours deterministic recovery over partial, ad‑hoc repair.
-
---------------------------------------------------------------------------------
-9. File Structure
---------------------------------------------------------------------------------
-
-src/
+```text
 │
-├── main.cpp
+├── src/
+│   ├── main.cpp
+│   │
+│   ├── websocket/
+│   │   ├── GeminiClient.hpp
+│   │   └── GeminiClient.cpp
+│   │
+│   ├── orderbook/
+│   │   ├── OrderBook.hpp
+│   │   └── OrderBook.cpp
+│   │
+│   ├── types/
+│   │   ├── TopOfBook.hpp
+│   │   ├── BestBidAsk.hpp
+│   │   ├── Side.hpp
+│   │   └── Constants.hpp
+│   │
+│   ├── util/
+│   │   ├── JsonParser.hpp
+│   │   ├── JsonParser.cpp
+│   │   └── PrintUtils.hpp
+│   │
+│   └── memory/
+│       ├── Arena.hpp
+│       └── MonitoredResource.hpp
 │
-├── websocket/
-│   ├── GeminiClient.hpp
-│   └── GeminiClient.cpp
+├── Design/
+│   ├── DESIGN.md
+│   ├── Architecture_Diagram.png
+│   ├── Memory_Architecture_Diagram.png
+│   └── Shutdown_Sequence_Diagram.png
 │
-├── orderbook/
-│   ├── OrderBook.hpp
-│   └── OrderBook.cpp
-│
-├── types/
-│   ├── TopOfBook.hpp
-│   ├── BestBidAsk.hpp
-│   └── Side.hpp
-│   └── Constants.hpp
-│ 
-│
-├── util/
-│   ├── JsonParser.hpp
-│   ├── JsonParser.cpp
-│   └── PrintUtils.hpp
-│
-└── memory/
-    ├── Arena.hpp
-    └── MonitoredResource.hpp
+├── CMakeLists.txt
+├── run.sh
+├── docker_run.sh
+├── Dockerfile
+└── .dockerignore
+```
+**Top-level files:**
 
-Top‑level:
-• CMakeLists.txt  
-• run.sh  
-• docker_run.sh  
-• Dockerfile  
-• .dockerignore  
+- `CMakeLists.txt`
+- `run.sh`
+- `docker_run.sh`
+- `Dockerfile`
+- `.dockerignore`
 
---------------------------------------------------------------------------------
-10. Summary
---------------------------------------------------------------------------------
+---
 
-The engine combines:
+## Conclusion
 
-• std::pmr::map for stable, sorted price‑level storage  
-• a layered PMR allocator stack for deterministic allocation behaviour  
-• a single‑writer update path with no mutexes on the hot path  
-• tiered memory‑pressure handling for long‑running stability  
-• a simple, robust WebSocket client layer via IXWebSocket  
+The engine combines a sorted, node-based order book with a layered PMR allocator stack and a single-writer WebSocket processing model.
 
-The result is an allocator-aware, single-writer market-data engine designed for predictable memory usage, controlled resource management and continuous WebSocket-based order-book reconstruction.
+Design-2 uses UPR to recycle frequent small allocations, MBR to allocate from a fixed Arena, and MonitoredResource to track upstream consumption. A tiered memory-control strategy and coordinated session lifecycle provide additional safeguards for continuous operation.
+
+The result is a C++20 market-data engine designed for predictable allocation behaviour, controlled memory usage and reliable Level-2 order-book reconstruction.
