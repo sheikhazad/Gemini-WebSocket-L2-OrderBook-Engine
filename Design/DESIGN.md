@@ -69,19 +69,19 @@ Refer to `Design/Architecture_Diagram.png`.
 ### 2.2 Thread Responsibilities
 
 **T1 — Main Thread**
-
-- Starts and stops WebSocket sessions.
-- Monitors application health and memory usage.
-- Coordinates session recovery and Arena reset.
-- Ensures dependent objects are destroyed in the correct order.
+- Initialises Arena, OrderBook and GeminiClient.
+- Starts Websocket client (Calls client.start()).
+- Runs the watchdog and memory-monitoring loop, sleeping approximately 200 ms between checks.
+- Monitors connection health and decides when to stop or restart the session.
 
 **T2 — WebSocket Network Thread**
 
 - Receives Gemini WebSocket messages.
-- Executes the registered message callback.
-- Parses JSON and applies incremental order-book updates.
+- Executes the registered message callback (onMessage())
+- Parses JSON and processes events 
+- Updates orderbook (insert, update, delete)
 - Calculates and compares top-of-book.
-- Emits output when relevant values change.
+- Emits output when top-of-book change.
 
 **Memory Subsystem**
 
