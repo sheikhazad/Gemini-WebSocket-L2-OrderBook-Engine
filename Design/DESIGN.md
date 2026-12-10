@@ -47,6 +47,25 @@ The engine follows a **single-writer architecture**. The WebSocket network threa
 
 Refer to `Design/Architecture_Diagram.png`.
 
+                Start
+                   ↓
+          Initialise Memory
+                   ↓
+          Connect to Gemini
+                   ↓
+          WebSocket Client
+                   ↓
+              JSON Parser
+                   ↓
+           Maintain Order Book
+       (Insert, Update, Delete
+          Bid/Ask Price Levels)
+                   ↓
+         Top-of-Book Calculation
+        (Best Bid/Ask + Change Detection)
+                   ↓
+          Market Data Output
+
 ### 2.2 Thread Responsibilities
 
 **T1 — Main Thread**
